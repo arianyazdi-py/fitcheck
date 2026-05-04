@@ -162,25 +162,70 @@ async def match_image(
             "text_score": round(text_sim, 4),
             "image_url": c["image_url"] or "",
             "source": c["source"],
+            "product_group_id": c.get("product_group_id"),
         })
 
     scored.sort(key=lambda x: x["confidence"], reverse=True)
-    scored = scored[:top_k]
 
-    above_threshold = [m for m in scored if m["confidence"] >= CONFIDENCE_THRESHOLD]
+    # Collapse by product_group_id — keep highest-scoring per group
+    seen_groups: dict[str, int] = {}
+    collapsed: list[dict] = []
+    for item in scored:
+        gid = item.get("product_group_id")
+        if gid and str(gid) in seen_groups:
+            continue
+        if gid:
+            seen_groups[str(gid)] = len(collapsed)
+        collapsed.append(item)
+
+    collapsed = collapsed[:top_k]
+
+    above_threshold = [m for m in collapsed if m["confidence"] >= CONFIDENCE_THRESHOLD]
     fallback = len(above_threshold) == 0
 
-    matches = above_threshold if above_threshold else scored[:3]
+    matches = above_threshold if above_threshold else collapsed[:3]
+
+    # Fetch sibling images for grouped matches
+    for match in matches:
+        gid = match.get("product_group_id")
+        if gid:
+            siblings = await _fetch_sibling_images(
+                session, gid, match["catalog_item_id"]
+            )
+            match["sibling_images"] = siblings
+        else:
+            match["sibling_images"] = []
+
+    # Strip internal fields before returning
+    for match in matches:
+        match.pop("product_group_id", None)
 
     logger.info(
         "Match complete: %d above threshold (%.2f), fallback=%s, top score=%.4f",
         len(above_threshold),
         CONFIDENCE_THRESHOLD,
         fallback,
-        scored[0]["confidence"] if scored else 0,
+        collapsed[0]["confidence"] if collapsed else 0,
     )
 
     return {"matches": matches, "fallback": fallback}
+
+
+async def _fetch_sibling_images(
+    session: AsyncSession, group_id, matched_item_id: str
+) -> list[str]:
+    """Fetch image URLs for other items in the same product group."""
+    q = text("""
+        SELECT image_url FROM catalog_items
+        WHERE product_group_id = cast(:gid AS uuid)
+          AND id != cast(:mid AS uuid)
+          AND image_url IS NOT NULL
+        LIMIT 5
+    """)
+    result = await session.execute(
+        q, {"gid": str(group_id), "mid": matched_item_id}
+    )
+    return [row[0] for row in result.fetchall()]
 
 
 async def _visual_search(
@@ -192,6 +237,7 @@ async def _visual_search(
                 id, brand, product_name, season, category,
                 detail_description, image_url, image_path, source,
                 image_embedding, text_embedding, data_quality_score,
+                product_group_id,
                 1 - (image_embedding <=> cast(:embedding AS vector)) AS visual_similarity
             FROM catalog_items
             WHERE image_embedding IS NOT NULL
@@ -208,6 +254,7 @@ async def _visual_search(
                 id, brand, product_name, season, category,
                 detail_description, image_url, image_path, source,
                 image_embedding, text_embedding, data_quality_score,
+                product_group_id,
                 1 - (image_embedding <=> cast(:embedding AS vector)) AS visual_similarity
             FROM catalog_items
             WHERE image_embedding IS NOT NULL

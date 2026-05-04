@@ -19,7 +19,7 @@ async def _search_all(item_dict: dict) -> dict:
 
     grailed_result, ebay_result = await asyncio.gather(grailed_task, ebay_task)
 
-    combined_results = grailed_result.get("results", []) + ebay_result.get("results", [])
+    combined_results = ebay_result.get("results", []) + grailed_result.get("results", [])
     query = grailed_result.get("query_used") or ebay_result.get("query_used", "")
 
     logger.info(

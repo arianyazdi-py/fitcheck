@@ -531,6 +531,158 @@ async def run_ebay_ingestion(
     )
 
 
+async def run_jv_ingestion(
+    data_dir: str | None = None,
+    scrape_first: bool = False,
+    brands: list[str] | None = None,
+    delay: float = 0.5,
+):
+    """Run the James Veloria ingestion pipeline: scrape then ingest."""
+    from app.ingestion.jv_scraper import scrape_james_veloria
+
+    start_time = time.time()
+    output_dir = data_dir or "scraped_data/jamesveloria"
+
+    if scrape_first:
+        logger.info("Starting James Veloria scrape for brands: %s", brands or "all")
+        await scrape_james_veloria(
+            output_dir=output_dir,
+            brands=brands,
+            enrich_images=True,
+            delay=1.0,
+        )
+
+    data_path = Path(output_dir)
+    if not data_path.exists():
+        logger.error("No James Veloria data directory found: %s", output_dir)
+        return
+
+    engine = create_async_engine(DATABASE_URL)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    total_stats = {"processed": 0, "skipped": 0, "failed": 0, "ingested": 0}
+    http_client = httpx.AsyncClient(timeout=30.0)
+
+    try:
+        async with session_factory() as session:
+            for json_file in sorted(data_path.glob("*.json")):
+                with open(json_file) as f:
+                    listings = json.load(f)
+
+                brand_name = json_file.stem.replace("_", " ").replace("and", "&").title()
+                logger.info("Ingesting %d James Veloria listings for %s", len(listings), brand_name)
+
+                for i, listing in enumerate(listings):
+                    brand = listing.get("brand", brand_name)
+                    product_name = listing.get("product_name", listing.get("title", ""))
+                    image_url = listing.get("image_url", "")
+                    season = listing.get("season", "")
+
+                    if not product_name or not image_url:
+                        total_stats["failed"] += 1
+                        continue
+
+                    logger.info("[%d/%d] %s — %s", i + 1, len(listings), brand, product_name)
+
+                    existing = await session.execute(
+                        text("SELECT id FROM catalog_items WHERE image_url = :url LIMIT 1"),
+                        {"url": image_url},
+                    )
+                    if existing.first():
+                        total_stats["skipped"] += 1
+                        continue
+
+                    brand_slug = brand.lower().replace(" ", "-").replace("&", "and")
+                    img_filename = f"jv_{i}_{brand_slug}.jpg"
+                    save_dir = os.path.join(CATALOG_IMAGES_DIR, brand_slug)
+                    image_bytes = await download_image(http_client, image_url, save_dir, img_filename)
+
+                    if not image_bytes:
+                        total_stats["failed"] += 1
+                        continue
+
+                    try:
+                        detections = detect_clothing(image_bytes)
+                    except Exception:
+                        detections = []
+
+                    if not detections:
+                        logger.info("  No clothing detected, skipping: %s", product_name)
+                        total_stats["failed"] += 1
+                        continue
+
+                    embed_bytes = crop_primary_item(image_bytes)
+
+                    try:
+                        image_emb = embed_image(embed_bytes)
+                    except Exception as e:
+                        logger.error("Image embedding failed for %s: %s", product_name, e)
+                        total_stats["failed"] += 1
+                        continue
+
+                    if not image_emb or any(math.isnan(v) for v in image_emb):
+                        total_stats["failed"] += 1
+                        continue
+
+                    detail_description = f"{brand} {product_name}"
+                    if season:
+                        detail_description = f"{brand} {season} {product_name}"
+
+                    text_emb = None
+                    try:
+                        text_emb = embed_text(detail_description)
+                        if text_emb and any(math.isnan(v) for v in text_emb):
+                            text_emb = None
+                    except Exception:
+                        pass
+
+                    quality = compute_quality_score(
+                        brand=brand,
+                        product_name=product_name,
+                        season=season,
+                        category="clothing",
+                        has_image_embedding=bool(image_emb),
+                        image_path=os.path.join(save_dir, img_filename),
+                        title=product_name,
+                    )
+
+                    item = CatalogItem(
+                        id=uuid.uuid4(),
+                        brand=brand,
+                        product_name=product_name,
+                        season=season,
+                        category="clothing",
+                        detail_description=detail_description,
+                        image_url=image_url,
+                        image_path=os.path.join(save_dir, img_filename),
+                        image_embedding=image_emb,
+                        text_embedding=text_emb,
+                        source="jamesveloria",
+                        data_quality_score=quality,
+                    )
+                    session.add(item)
+                    total_stats["ingested"] += 1
+                    total_stats["processed"] += 1
+
+                    if total_stats["ingested"] % 10 == 0:
+                        await session.commit()
+                        logger.info("Committed batch — %d ingested so far", total_stats["ingested"])
+
+                    await asyncio.sleep(delay)
+
+            await session.commit()
+    finally:
+        await http_client.aclose()
+
+    await engine.dispose()
+
+    elapsed = time.time() - start_time
+    logger.info(
+        "James Veloria ingestion complete in %.1fs — ingested=%d, skipped=%d, failed=%d",
+        elapsed, total_stats["ingested"], total_stats["skipped"], total_stats["failed"],
+    )
+
+
 async def rescore_catalog():
     """Backfill data_quality_score for all existing catalog items."""
     engine = create_async_engine(DATABASE_URL)
@@ -776,7 +928,7 @@ def main():
     parser.add_argument("--file", help="Single JSON file to ingest")
     parser.add_argument("--scrape", action="store_true", help="Scrape before ingesting")
     parser.add_argument(
-        "--source", choices=["grailed", "ebay"], default="grailed",
+        "--source", choices=["grailed", "ebay", "jamesveloria"], default="grailed",
         help="Data source to scrape/ingest from (default: grailed)"
     )
     parser.add_argument(
@@ -811,6 +963,14 @@ def main():
         "--rescore", action="store_true",
         help="Backfill data_quality_score for all existing catalog items"
     )
+    parser.add_argument(
+        "--deduplicate", action="store_true",
+        help="Run catalog deduplication (group similar items by product_group_id)"
+    )
+    parser.add_argument(
+        "--dedup-threshold", type=float, default=0.92,
+        help="Cosine similarity threshold for visual dedup grouping (default: 0.92)"
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -818,6 +978,11 @@ def main():
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
         datefmt="%H:%M:%S",
     )
+
+    if args.deduplicate:
+        from app.ingestion.dedup import run_dedup
+        asyncio.run(run_dedup(threshold=args.dedup_threshold))
+        return
 
     if args.rescore:
         asyncio.run(rescore_catalog())
@@ -831,7 +996,16 @@ def main():
         asyncio.run(reclean_titles())
         return
 
-    if args.source == "ebay":
+    if args.source == "jamesveloria":
+        asyncio.run(
+            run_jv_ingestion(
+                data_dir=args.data_dir,
+                scrape_first=args.scrape,
+                brands=args.brands,
+                delay=args.delay,
+            )
+        )
+    elif args.source == "ebay":
         asyncio.run(
             run_ebay_ingestion(
                 data_dir=args.data_dir,

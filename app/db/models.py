@@ -29,6 +29,9 @@ class CatalogItem(Base):
     text_embedding = mapped_column(Vector(TEXT_EMBEDDING_DIM), nullable=True)
     source: Mapped[str] = mapped_column(String(64), default="manual")
     data_quality_score: Mapped[float | None] = mapped_column(Float, default=None)
+    product_group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), index=True, default=None
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
